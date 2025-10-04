@@ -22,6 +22,11 @@ struct ausrc_st {
 	jack_client_t *client;
 	jack_port_t **portv;
 	jack_nframes_t nframes;       /* num frames per port (channel) */
+
+	struct auresamp *resamp;
+	int16_t *sampv_lin;
+	int16_t *sampv_rs;
+	size_t sampv_rs_size;     /* allocated size of sampv_rs buffer (in samples) */
 };
 
 
@@ -32,10 +37,9 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 	size_t sampc = nframes * st->prm.ch;
 	size_t ch, j;
 	uint64_t ts;
+	int err;
 
 	ts = jack_frames_to_time(st->client, jack_last_frame_time(st->client));
-
-	/* 2. convert from 16-bit to float and copy to Jack */
 
 	/* 3. de-interleave [LRLRLRLR] -> [LLLLL]+[RRRRR] */
 	for (ch = 0; ch < st->prm.ch; ch++) {
@@ -50,8 +54,73 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 		}
 	}
 
-	auframe_init(&af, st->prm.fmt, st->sampv, sampc, st->prm.srate,
-		     st->prm.ch);
+	if (st->prm.fmt == AUFMT_S16LE) {
+		/* convert from float to 16-bit */
+		auconv_to_s16(st->sampv_lin, AUFMT_FLOAT, st->sampv, sampc);
+
+		if (st->resamp) {
+			size_t out_sampc_max = st->sampv_rs_size; /* in samples (incl. channels) */
+			size_t out_sampc = out_sampc_max;
+
+			/* resample from JACK engine rate to application rate */
+			err = auresamp(st->resamp,
+						   st->sampv_rs, &out_sampc,
+						   st->sampv_lin, sampc);
+
+			if (err) {
+				info("jack: auresamp err: %d (max %zu req)\n", err, out_sampc_max);
+				return 0;
+			}
+
+			if (out_sampc > out_sampc_max)
+				out_sampc = out_sampc_max;
+			/* ensure multiple of channels */
+			out_sampc -= (out_sampc % st->prm.ch);
+
+			auframe_init(&af, st->prm.fmt, st->sampv_rs, out_sampc,
+						 st->prm.srate, st->prm.ch);
+		}
+		else {
+			/* same sample rate, no resampling needed */
+			auframe_init(&af, st->prm.fmt, st->sampv_lin, sampc,
+				     st->prm.srate, st->prm.ch);
+		}
+	}
+	else if (st->prm.fmt == AUFMT_FLOAT && st->resamp) {
+		/* AUFMT_FLOAT with resampling - convert to s16, resample, then back */
+		size_t out_sampc_max = st->sampv_rs_size;
+		size_t out_sampc = out_sampc_max;
+
+		/* convert from float to 16-bit for resampling */
+		auconv_to_s16(st->sampv_lin, AUFMT_FLOAT, st->sampv, sampc);
+
+		/* resample from JACK engine rate to application rate */
+		err = auresamp(st->resamp,
+					   st->sampv_rs, &out_sampc,
+					   st->sampv_lin, sampc);
+
+		if (err) {
+			info("jack: auresamp err: %d (max %zu req)\n", err, out_sampc_max);
+			return 0;
+		}
+
+		if (out_sampc > out_sampc_max)
+			out_sampc = out_sampc_max;
+		/* ensure multiple of channels */
+		out_sampc -= (out_sampc % st->prm.ch);
+
+		/* convert resampled s16 back to float */
+		auconv_from_s16(AUFMT_FLOAT, st->sampv, st->sampv_rs, out_sampc);
+
+		auframe_init(&af, st->prm.fmt, st->sampv, out_sampc,
+					 st->prm.srate, st->prm.ch);
+	}
+	else {
+		/* AUFMT_FLOAT - no resampling supported */
+		auframe_init(&af, st->prm.fmt, st->sampv, sampc, st->prm.srate,
+			     st->prm.ch);
+	}
+
 	af.timestamp = ts;
 
 	/* 1. read data from app (signed 16-bit) interleaved */
@@ -72,6 +141,9 @@ static void ausrc_destructor(void *arg)
 
 	mem_deref(st->sampv);
 	mem_deref(st->portv);
+	mem_deref(st->resamp);
+	mem_deref(st->sampv_rs);
+	mem_deref(st->sampv_lin);
 }
 
 
@@ -134,14 +206,86 @@ static int start_jack(struct ausrc_st *st)
 	     engine_srate, st->nframes);
 
 	/* currently the application must use the same sample-rate
-	   as the jack server backend */
+	   as the jack server backend for floats;
+	   for s16le we can do resampling and convert from floats */
 	if (engine_srate != st->prm.srate) {
-		warning("jack: samplerate %uHz expected\n", engine_srate);
-		return EINVAL;
+		if (st->prm.fmt == AUFMT_S16LE || st->prm.fmt == AUFMT_FLOAT) {
+			int err;
+
+			info("jack: enable resampler:"
+					" %uHz/%uch --> %uHz/%uch\n",
+	    			engine_srate, st->prm.ch,
+					st->prm.srate, st->prm.ch);
+
+			st->resamp = mem_alloc(sizeof(*st->resamp), NULL);
+			if (!st->resamp)
+				return ENOMEM;
+
+			auresamp_init(st->resamp);
+			err = auresamp_setup(st->resamp,
+                                     engine_srate, st->prm.ch,
+                                     st->prm.srate, st->prm.ch);
+
+			if (err) {
+				warning("jack: could not setup resampler"
+                        	        " (%m)\n", err);
+				return EINVAL;
+			}
+
+		}
+		else {
+			warning("jack: samplerate %uHz expected\n", engine_srate);
+			return EINVAL;
+		}
+	}
+
+	if (st->prm.fmt == AUFMT_S16LE || 
+		(st->prm.fmt == AUFMT_FLOAT && st->resamp)) {
+		/* Always allocate buffer for float to s16 conversion */
+		st->sampv_lin = mem_alloc(st->nframes *
+			st->prm.ch * sizeof(int16_t), NULL);
+
+		if (!st->sampv_lin)
+			return ENOMEM;
+
+		/* Pre-allocate resampling output buffer if needed */
+		if (st->resamp) {
+			/* Compute precise worst-case output frames for this JACK period
+			 * out_frames = ceil(nframes * target_srate / engine_srate)
+			 * Add generous safety margin to account for filter latency.
+			 */
+			const uint32_t target_srate = st->prm.srate;
+			const uint32_t eng_srate    = engine_srate; /* from above */
+			size_t out_frames = (size_t)((st->nframes * (uint64_t)target_srate
+										  + eng_srate - 1) / eng_srate);
+			out_frames += 256; /* safety margin in frames */
+
+			/* Total samples = frames * channels */
+			st->sampv_rs_size = out_frames * st->prm.ch;
+			st->sampv_rs = mem_alloc(st->sampv_rs_size * sizeof(int16_t), NULL);
+
+			if (!st->sampv_rs)
+				return ENOMEM;
+
+			info("jack: source allocated resampling buffer: %zu samples "
+				 "(%zu frames * %u ch, eng %u -> tgt %u)\n",
+				 st->sampv_rs_size, out_frames, st->prm.ch,
+				 eng_srate, target_srate);
+		}
 	}
 
 	st->sampc = st->nframes * st->prm.ch;
-	st->sampv = mem_alloc(st->sampc * sizeof(float), NULL);
+	{
+		/* Allocate float buffer large enough for both JACK input period and
+		   potential resampled output when format is FLOAT. */
+		size_t sampv_float_cap = st->sampc;
+		if (st->prm.fmt == AUFMT_FLOAT && st->resamp) {
+			/* resampled output (in samples incl. channels) equals s16 rs size */
+			if (st->sampv_rs_size > sampv_float_cap)
+				sampv_float_cap = st->sampv_rs_size;
+		}
+		st->sampv = mem_alloc(sampv_float_cap * sizeof(float), NULL);
+	}
 	if (!st->sampv)
 		return ENOMEM;
 
@@ -190,10 +334,19 @@ static int start_jack(struct ausrc_st *st)
 			return ENODEV;
 		}
 
-		for (ch=0; ch<st->prm.ch; ch++) {
-			if (jack_connect(st->client, ports[ch],
-					jack_port_name(st->portv[ch]))) {
-				warning("jack: cannot connect output ports\n");
+		{
+			/* Connect all ports. In case of fewer physical ports than
+			   requested channels, cycle across available ports. */
+			unsigned i;
+			ch = 0;
+			for (i = 0; ports[i] != NULL; i++) {
+				if (jack_connect(st->client, ports[i],
+								 jack_port_name(st->portv[ch]))) {
+					warning("jack: cannot connect output ports\n");
+				}
+				++ch;
+				if (ch >= st->prm.ch)
+					ch = 0;
 			}
 		}
 
@@ -217,9 +370,16 @@ int jack_src_alloc(struct ausrc_st **stp, const struct ausrc *as,
 		return EINVAL;
 
 	if (prm->fmt != AUFMT_FLOAT) {
-		warning("jack: source: unsupported sample format (%s)\n",
-			aufmt_name(prm->fmt));
-		return ENOTSUP;
+		if (prm->fmt == AUFMT_S16LE) {
+			info("jack: NOTE: source sample conversion"
+				" needed: %s  -->  %s\n",
+				aufmt_name(AUFMT_FLOAT), aufmt_name(prm->fmt));
+		}
+		else {
+			warning("jack: source: unsupported sample format (%s)\n",
+				aufmt_name(prm->fmt));
+			return ENOTSUP;
+		}
 	}
 
 	st = mem_zalloc(sizeof(*st), ausrc_destructor);

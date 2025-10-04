@@ -128,6 +128,69 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 			st->extra = diff;
 		}
 	}
+	else if (st->prm.fmt == AUFMT_FLOAT && st->resamp) {
+		/* AUFMT_FLOAT with resampling */
+		size_t sampc_rs_out = 0;
+		size_t sampc_rs;
+
+		if (st->resamp->up) {
+			/* upsampling */
+			sampc_rs = (sampc / st->prm.ch) /
+				st->resamp->ratio;
+
+			if (sampc_rs * st->prm.ch * st->resamp->ratio
+				+ st->extra < sampc) {
+
+				/* need to read one extra sample
+					per channel */
+				++sampc_rs;
+			}
+			sampc_rs = sampc_rs * st->prm.ch;
+		}
+		else {
+			/* downsampling */
+			sampc_rs = sampc * st->resamp->ratio;
+		}
+
+		auframe_init(&af, st->prm.fmt, st->sampv, sampc_rs,
+			     st->prm.srate, st->prm.ch);
+
+		/* 1. read data from app (floats) interleaved,
+			other sample rate */
+		st->wh(&af, st->arg);
+
+		/* convert to s16 for resampling */
+		auconv_to_s16(st->sampv_rs, AUFMT_FLOAT, st->sampv, sampc_rs);
+
+		/* resample */
+		err = auresamp(st->resamp,
+			st->sampv_lin + st->extra, &sampc_rs_out,
+			st->sampv_rs, sampc_rs);
+
+		if (err) {
+			info("jack: auresamp err: %d\n", err);
+			return 0;
+		}
+
+		/* convert from 16-bit to float */
+		auconv_from_s16(AUFMT_FLOAT, st->sampv, st->sampv_lin, sampc);
+
+		if (st->resamp && st->resamp->up &&
+			sampc_rs_out + st->extra >= sampc) {
+			/* this code is only for upsampling where there are
+				extra bytes left over,
+				byte offset is saved in st->extra */
+			size_t diff = sampc_rs_out + st->extra - sampc;
+
+			/* move remaining samples to start of sampv_lin buffer
+				to be used next callback */
+			for (size_t i=0;i<diff;i++) {
+				st->sampv_lin[i] = st->sampv_lin[sampc+i];
+			}
+
+			st->extra = diff;
+		}
+	}
 	else {
 		/* 1. read data from app (floats) interleaved */
 		auframe_init(&af, st->prm.fmt, st->sampv, sampc, st->prm.srate,
@@ -231,7 +294,7 @@ static int start_jack(struct auplay_st *st)
 	   as the jack server backend for floats;
 	   for s16le we can do resampling and convert to floats */
 	if (engine_srate != st->prm.srate) {
-		if (st->prm.fmt == AUFMT_S16LE) {
+		if (st->prm.fmt == AUFMT_S16LE || st->prm.fmt == AUFMT_FLOAT) {
 			int err;
 
 			info("jack: enable resampler:"
@@ -264,27 +327,41 @@ static int start_jack(struct auplay_st *st)
 		}
 	}
 
-	if (st->prm.fmt == AUFMT_S16LE) {
+	if (st->prm.fmt == AUFMT_S16LE || 
+		(st->prm.fmt == AUFMT_FLOAT && st->resamp)) {
+		size_t out_sampc_cap = st->nframes * st->prm.ch;
+		/* small safety margin for upsampling remainder handling */
+		out_sampc_cap += st->prm.ch;
+
 		if (st->resamp) {
-			if (!st->resamp->up) {
-				/* for downsampling we need *
-					ratio for fir_filter, see auresamp */
-				st->sampv_lin = mem_alloc(st->nframes *
-				st->prm.ch * sizeof(int16_t) *
-				st->resamp->ratio, NULL);
-			}
-			else {
-				/* for upsampling we need space for
-					1 extra resampled sample per channel */
-				st->sampv_lin = mem_alloc(
-					(st->nframes + st->resamp->ratio)
-				 	* st->prm.ch * sizeof(int16_t), NULL);
+			/* Allocate s16 buffer large enough to hold one JACK period of
+			   output samples regardless of up/down sampling. */
+			st->sampv_lin = mem_alloc(out_sampc_cap * sizeof(int16_t), NULL);
+
+			/* Pre-allocate resampling input buffer for AUFMT_FLOAT */
+			if (st->prm.fmt == AUFMT_FLOAT) {
+				size_t input_frames;
+				if (st->resamp->up) {
+					/* upsampling - input frames will be smaller */
+					input_frames = st->nframes / st->resamp->ratio;
+					if (input_frames * st->resamp->ratio < st->nframes)
+						++input_frames; /* ceil */
+				} else {
+					/* downsampling - input frames will be larger */
+					input_frames = st->nframes * st->resamp->ratio;
+				}
+				/* Add extra for safety and multiply by channels */
+				size_t input_sampc = (input_frames + 1) * st->prm.ch;
+
+				st->sampv_rs = mem_alloc(input_sampc * sizeof(int16_t), NULL);
+
+				if (!st->sampv_rs)
+					return ENOMEM;
 			}
 		}
 		else {
 			/* same sample rate, straight alloc */
-			st->sampv_lin = mem_alloc(st->nframes *
-			st->prm.ch * sizeof(int16_t), NULL);
+			st->sampv_lin = mem_alloc(out_sampc_cap * sizeof(int16_t), NULL);
 		}
 
 		if (!st->sampv_lin)
