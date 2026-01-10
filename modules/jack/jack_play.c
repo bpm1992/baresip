@@ -24,7 +24,11 @@ struct auplay_st {
 
 	struct auresamp *resamp;
 	int16_t *sampv_lin;
+	size_t sampv_lin_size;    /* allocated size of sampv_lin buffer (in samples) */
 	int16_t *sampv_rs;
+	size_t sampv_rs_size;     /* allocated size of sampv_rs buffer (in samples) */
+	float *sampv_float;       /* buffer for reading float samples from app */
+	size_t sampv_float_size;  /* allocated size of sampv_float buffer (in samples) */
 	size_t extra;	/* number of extra samples at beginning of sampv_lin */
 };
 
@@ -53,36 +57,21 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 		if (st->resamp) {
 			size_t sampc_rs;
 
-			if (st->resamp->up) {
-				/* upsampling */
-				sampc_rs = (sampc / st->prm.ch) /
-					st->resamp->ratio;
+			/* Calculate input samples needed based on actual sample rates.
+			 * For external resampler, st->resamp->ratio may not be set.
+			 * app_srate (st->prm.srate) -> JACK engine rate
+			 * We need: input_frames = output_frames * app_srate / engine_srate
+			 */
+			jack_nframes_t engine_srate = jack_get_sample_rate(st->client);
+			size_t input_frames = ((size_t)nframes * st->prm.srate + 
+				engine_srate - 1) / engine_srate;
+			/* Add 1 for safety margin */
+			input_frames += 1;
+			sampc_rs = input_frames * st->prm.ch;
 
-				if (sampc_rs * st->prm.ch * st->resamp->ratio
-					+ st->extra < sampc) {
-
-					/* need to read one extra sample
-						per channel */
-					++sampc_rs;
-				}
-				sampc_rs = sampc_rs * st->prm.ch;
-			}
-			else {
-				/* downsampling */
-				sampc_rs = sampc * st->resamp->ratio;
-			}
-
-			if (!st->sampv_rs) {
-				st->sampv_rs = mem_alloc(sampc_rs *
-					sizeof(int16_t), NULL);
-
-				if (!st->sampv_rs) {
-
-					warning("jack: could not "
-						"alloc memory\n");
-					return 0;
-				}
-			}
+			/* Clamp to pre-allocated buffer size */
+			if (sampc_rs > st->sampv_rs_size)
+				sampc_rs = st->sampv_rs_size;
 
 			auframe_init(&af, st->prm.fmt, st->sampv_rs, sampc_rs,
 				     st->prm.srate, st->prm.ch);
@@ -91,9 +80,10 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 				other sample rate */
 			st->wh(&af, st->arg);
 
-			/* resample */
+			/* resample from app rate to JACK engine rate */
+			sampc_rs_out = st->sampv_lin_size - st->extra;
 			err = auresamp(st->resamp,
-				st->sampv_lin + st->extra, &sampc_rs_out,
+				st->sampv_lin, &sampc_rs_out,
 				st->sampv_rs, sampc_rs);
 
 			if (err) {
@@ -111,48 +101,29 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 
 		/* convert from 16-bit to float */
 		auconv_from_s16(AUFMT_FLOAT, st->sampv, st->sampv_lin, sampc);
-
-		if (st->resamp && st->resamp->up &&
-			sampc_rs_out + st->extra >= sampc) {
-			/* this code is only for upsampling where there are
-				extra bytes left over,
-				byte offset is saved in st->extra */
-			size_t diff = sampc_rs_out + st->extra - sampc;
-
-			/* move remaining samples to start of sampv_lin buffer
-				to be used next callback */
-			for (size_t i=0;i<diff;i++) {
-				st->sampv_lin[i] = st->sampv_lin[sampc+i];
-			}
-
-			st->extra = diff;
-		}
 	}
 	else if (st->prm.fmt == AUFMT_FLOAT && st->resamp) {
 		/* AUFMT_FLOAT with resampling */
 		size_t sampc_rs_out = 0;
 		size_t sampc_rs;
 
-		if (st->resamp->up) {
-			/* upsampling */
-			sampc_rs = (sampc / st->prm.ch) /
-				st->resamp->ratio;
+		/* Calculate input samples needed based on actual sample rates.
+		 * For external resampler, st->resamp->ratio may not be set.
+		 * app_srate (st->prm.srate) -> JACK engine rate
+		 * We need: input_frames = output_frames * app_srate / engine_srate
+		 */
+		jack_nframes_t engine_srate = jack_get_sample_rate(st->client);
+		size_t input_frames = ((size_t)nframes * st->prm.srate + 
+			engine_srate - 1) / engine_srate;
+		/* Add 1 for safety margin */
+		input_frames += 1;
+		sampc_rs = input_frames * st->prm.ch;
 
-			if (sampc_rs * st->prm.ch * st->resamp->ratio
-				+ st->extra < sampc) {
+		/* Clamp to pre-allocated buffer size */
+		if (sampc_rs > st->sampv_float_size)
+			sampc_rs = st->sampv_float_size;
 
-				/* need to read one extra sample
-					per channel */
-				++sampc_rs;
-			}
-			sampc_rs = sampc_rs * st->prm.ch;
-		}
-		else {
-			/* downsampling */
-			sampc_rs = sampc * st->resamp->ratio;
-		}
-
-		auframe_init(&af, st->prm.fmt, st->sampv, sampc_rs,
+		auframe_init(&af, st->prm.fmt, st->sampv_float, sampc_rs,
 			     st->prm.srate, st->prm.ch);
 
 		/* 1. read data from app (floats) interleaved,
@@ -160,11 +131,12 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 		st->wh(&af, st->arg);
 
 		/* convert to s16 for resampling */
-		auconv_to_s16(st->sampv_rs, AUFMT_FLOAT, st->sampv, sampc_rs);
+		auconv_to_s16(st->sampv_rs, AUFMT_FLOAT, st->sampv_float, sampc_rs);
 
-		/* resample */
+		/* resample from app rate to JACK engine rate */
+		sampc_rs_out = st->sampv_lin_size;
 		err = auresamp(st->resamp,
-			st->sampv_lin + st->extra, &sampc_rs_out,
+			st->sampv_lin, &sampc_rs_out,
 			st->sampv_rs, sampc_rs);
 
 		if (err) {
@@ -172,24 +144,8 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 			return 0;
 		}
 
-		/* convert from 16-bit to float */
+		/* convert from 16-bit to float for JACK output */
 		auconv_from_s16(AUFMT_FLOAT, st->sampv, st->sampv_lin, sampc);
-
-		if (st->resamp && st->resamp->up &&
-			sampc_rs_out + st->extra >= sampc) {
-			/* this code is only for upsampling where there are
-				extra bytes left over,
-				byte offset is saved in st->extra */
-			size_t diff = sampc_rs_out + st->extra - sampc;
-
-			/* move remaining samples to start of sampv_lin buffer
-				to be used next callback */
-			for (size_t i=0;i<diff;i++) {
-				st->sampv_lin[i] = st->sampv_lin[sampc+i];
-			}
-
-			st->extra = diff;
-		}
 	}
 	else {
 		/* 1. read data from app (floats) interleaved */
@@ -219,12 +175,13 @@ static void auplay_destructor(void *arg)
 {
 	struct auplay_st *st = arg;
 
-	info("jack: destroy\n");
+	info("jack: player destroy\n");
 
 	if (st->client)
 		jack_client_close(st->client);
 
 	mem_deref(st->sampv);
+	mem_deref(st->sampv_float);
 	mem_deref(st->portv);
 	mem_deref(st->resamp);
 	mem_deref(st->sampv_rs);
@@ -329,43 +286,57 @@ static int start_jack(struct auplay_st *st)
 
 	if (st->prm.fmt == AUFMT_S16LE || 
 		(st->prm.fmt == AUFMT_FLOAT && st->resamp)) {
+		/* sampv_lin holds resampled output (s16) at JACK rate.
+		 * The resampler may produce slightly more output than expected
+		 * due to internal filtering, so add generous margin.
+		 */
 		size_t out_sampc_cap = st->nframes * st->prm.ch;
-		/* small safety margin for upsampling remainder handling */
-		out_sampc_cap += st->prm.ch;
+		/* Add 5% margin + fixed margin for resampler filter latency */
+		out_sampc_cap += (out_sampc_cap / 20) + (st->prm.ch * 8);
 
-		if (st->resamp) {
-			/* Allocate s16 buffer large enough to hold one JACK period of
-			   output samples regardless of up/down sampling. */
-			st->sampv_lin = mem_alloc(out_sampc_cap * sizeof(int16_t), NULL);
-
-			/* Pre-allocate resampling input buffer for AUFMT_FLOAT */
-			if (st->prm.fmt == AUFMT_FLOAT) {
-				size_t input_frames;
-				if (st->resamp->up) {
-					/* upsampling - input frames will be smaller */
-					input_frames = st->nframes / st->resamp->ratio;
-					if (input_frames * st->resamp->ratio < st->nframes)
-						++input_frames; /* ceil */
-				} else {
-					/* downsampling - input frames will be larger */
-					input_frames = st->nframes * st->resamp->ratio;
-				}
-				/* Add extra for safety and multiply by channels */
-				size_t input_sampc = (input_frames + 1) * st->prm.ch;
-
-				st->sampv_rs = mem_alloc(input_sampc * sizeof(int16_t), NULL);
-
-				if (!st->sampv_rs)
-					return ENOMEM;
-			}
-		}
-		else {
-			/* same sample rate, straight alloc */
-			st->sampv_lin = mem_alloc(out_sampc_cap * sizeof(int16_t), NULL);
-		}
-
+		st->sampv_lin_size = out_sampc_cap;
+		st->sampv_lin = mem_alloc(out_sampc_cap * sizeof(int16_t), NULL);
 		if (!st->sampv_lin)
 			return ENOMEM;
+
+		info("jack: player allocated sampv_lin: %zu samples "
+			 "(nframes=%u, ch=%u)\n",
+			 st->sampv_lin_size, st->nframes, st->prm.ch);
+
+		if (st->resamp) {
+			/* sampv_rs holds app-rate samples (s16) - input from app
+			 * Calculate input buffer size based on actual sample rates.
+			 * input_frames = jack_frames * app_srate / engine_srate
+			 * We add margin for rounding.
+			 */
+			size_t input_frames = ((size_t)st->nframes * st->prm.srate +
+				engine_srate - 1) / engine_srate;
+			input_frames += 4; /* safety margin */
+			
+			st->sampv_rs_size = input_frames * st->prm.ch;
+			st->sampv_rs = mem_alloc(st->sampv_rs_size * sizeof(int16_t), NULL);;
+
+			if (!st->sampv_rs)
+				return ENOMEM;
+
+			info("jack: player allocated sampv_rs: %zu samples "
+				 "(%zu frames * %u ch)\n",
+				 st->sampv_rs_size, input_frames, st->prm.ch);
+
+			/* For AUFMT_FLOAT, we need an additional float buffer for
+			 * reading from app before converting to s16 for resampling
+			 */
+			if (st->prm.fmt == AUFMT_FLOAT) {
+				st->sampv_float_size = st->sampv_rs_size;
+				st->sampv_float = mem_alloc(st->sampv_float_size *
+					sizeof(float), NULL);
+				if (!st->sampv_float)
+					return ENOMEM;
+
+				info("jack: player allocated sampv_float: %zu samples\n",
+					 st->sampv_float_size);
+			}
+		}
 	}
 
 	st->sampc = st->nframes * st->prm.ch;
