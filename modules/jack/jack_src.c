@@ -22,6 +22,7 @@ struct ausrc_st {
 	jack_client_t *client;
 	jack_port_t **portv;
 	jack_nframes_t nframes;       /* num frames per port (channel) */
+	float in_gain;                /* input gain (0.0 - 1.0+) */
 
 	struct auresamp *resamp;
 	int16_t *sampv_lin;
@@ -49,7 +50,7 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 		buffer = jack_port_get_buffer(st->portv[ch], st->nframes);
 
 		for (j = 0; j < nframes; j++) {
-			float samp = buffer[j];
+			float samp = buffer[j] * st->in_gain;
 			st->sampv[j*st->prm.ch + ch] = samp;
 		}
 	}
@@ -163,6 +164,17 @@ static int start_jack(struct ausrc_st *st)
 	bool jack_connect_ports = true;
 	(void)conf_get_bool(conf, "jack_connect_ports",
 				&jack_connect_ports);
+
+	/* input gain: default 1.0 (unity), <1.0 attenuates */
+	{
+		double in_gain_d = 1.0;
+		(void)conf_get_float(conf, "jack_in_gain", &in_gain_d);
+		if (in_gain_d < 0.0)
+			in_gain_d = 0.0;
+		st->in_gain = (float)in_gain_d;
+	}
+
+	info("jack: source input gain: %.2f\n", (double)st->in_gain);
 
 	/* open a client connection to the JACK server */
 	len = jack_client_name_size();

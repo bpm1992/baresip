@@ -30,6 +30,7 @@ struct auplay_st {
 	float *sampv_float;       /* buffer for reading float samples from app */
 	size_t sampv_float_size;  /* allocated size of sampv_float buffer (in samples) */
 	size_t extra;	/* number of extra samples at beginning of sampv_lin */
+	float out_gain;               /* output gain (0.0 - 1.0+) */
 };
 
 
@@ -163,7 +164,7 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 
 		for (j = 0; j < nframes; j++) {
 			float samp = st->sampv[j*st->prm.ch + ch];
-			buffer[j] = samp;
+			buffer[j] = samp * st->out_gain;
 		}
 	}
 
@@ -205,6 +206,17 @@ static int start_jack(struct auplay_st *st)
 	bool jack_connect_ports = true;
 	(void)conf_get_bool(conf, "jack_connect_ports",
 				  &jack_connect_ports);
+
+	/* output gain: default 1.0 (unity), <1.0 attenuates */
+	{
+		double out_gain_d = 1.0;
+		(void)conf_get_float(conf, "jack_out_gain", &out_gain_d);
+		if (out_gain_d < 0.0)
+			out_gain_d = 0.0;
+		st->out_gain = (float)out_gain_d;
+	}
+
+	info("jack: playback output gain: %.2f\n", (double)st->out_gain);
 
 	/* open a client connection to the JACK server */
 	len = jack_client_name_size();

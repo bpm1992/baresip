@@ -5,6 +5,13 @@ All notable changes to baresip will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v4.1.1 - 2026-01-10 (GMC custom)
+
+### What's Changed
+
+* jack: Add `jack_in_gain` and `jack_out_gain` config parameters for input/output gain control at the JACK boundary. Both default to 1.0 (unity). Values below 1.0 attenuate, above 1.0 boost; negative values are clamped to 0.0.
+* jack: Add sample rate conversion support in both playback and capture paths, enabling 44.1 kHz ↔ 48 kHz interoperability with JACK servers (e.g. Rivendell). Resampling is performed via `auresamp` and is triggered automatically when the JACK engine sample rate differs from the application rate.
+
 ## v4.1.0 - 2025-09-10
 
 ### What's Changed
