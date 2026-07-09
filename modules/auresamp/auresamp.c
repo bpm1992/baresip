@@ -120,7 +120,8 @@ static int resamp_setup(struct auresamp_st *st, struct auframe *af)
 	int err = 0;
 
 	err = auresamp_setup(&st->resamp, af->srate, af->ch,
-			     st->oprm.srate, st->oprm.ch);
+			     st->oprm.srate, st->oprm.ch,
+			     af->sampc / af->ch, false);
 	if (err) {
 		warning("resample: auresamp_setup error (%m)\n", err);
 		return err;

@@ -176,7 +176,8 @@ static int process_resamp(struct mixstatus *st, const struct auframe *afsrc)
 				st->prm.srate, st->prm.ch);
 		err = auresamp_setup(&st->resamp,
 				st->ausrc_prm.srate, st->ausrc_prm.ch,
-				st->prm.srate, st->prm.ch);
+				st->prm.srate, st->prm.ch,
+				st->sampc_max / st->ausrc_prm.ch, false);
 		if (err) {
 			warning("mixausrc: could not initialize a "
 					"resampler (%m)\n", err);

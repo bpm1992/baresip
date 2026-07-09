@@ -5,6 +5,29 @@ All notable changes to baresip will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v4.1.3 - 2026-07-09 (GMC)
+
+### Fixed
+
+* jack: Guard against `jack_get_sample_rate()` occasionally returning an invalid value (observed as `0` or `UINT32_MAX`) immediately after `jack_client_open()` in both `jack_play.c` and `jack_src.c`. This raced with JACK engine bring-up (e.g. server autostart) or another client mid-connect, and previously fed a garbage rate straight into `auresamp_setup()`, failing deep inside libswresample with a confusing "out of range" error and aborting the source/player start. Now retries up to 5 times (20 ms apart), logging each attempt and the outcome, before giving up with a clear "still invalid after retrying" warning.
+
+## v4.1.2 - 2026-06-11 (GMC)
+
+### Fixed
+
+* jack: Replace static `ceil(nframes × ratio) + 1` input-frame sizing with `auresamp_get_input_frames()`, which subtracts samples already buffered inside libswresample via `swr_get_delay()`. The old `+1` over-request drained the application playout buffer at ~105 samples/sec, producing cutouts every 9–18 seconds on a 48 kHz ↔ 44.1 kHz conversion.
+* jack: Add carry-over buffer (`st->extra`) in playback path to save resampler output that exceeds `nframes` across JACK callbacks, preventing accumulated phase drift at the 160:147 ratio.
+* jack: Zero-fill `sampv_lin` when the resampler produces fewer samples than required (filter warmup, phase rounding) so JACK never receives stale data from a prior callback.
+* jack: Allocate `sampv_lin` with `mem_zalloc` to ensure the output buffer is zero-initialized before the resampler warms up on first use.
+* jack: Use callback `nframes` (not the cached `st->nframes`) in `jack_port_get_buffer` in both playback and capture paths, matching the actual JACK period size for that callback.
+
+### Added
+
+* jack: Register `jack_set_xrun_callback` in both `jack_play.c` and `jack_src.c`; buffer underruns and overruns now appear in the log as `jack: player xrun` / `jack: source xrun`.
+
+
+---
+
 ## v4.1.1 - 2026-01-10 (GMC custom)
 
 ### What's Changed

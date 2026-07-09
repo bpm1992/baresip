@@ -3,6 +3,7 @@
  *
  * Copyright (C) 2010 Alfred E. Heggestad
  */
+#include <string.h>
 #include <re.h>
 #include <rem.h>
 #include <baresip.h>
@@ -28,7 +29,110 @@ struct ausrc_st {
 	int16_t *sampv_lin;
 	int16_t *sampv_rs;
 	size_t sampv_rs_size;     /* allocated size of sampv_rs buffer (in samples) */
+
+	/* Concealment on resampler error (never drop a JACK period) */
+	void *last_good_buf;      /* same type/size as the delivered buffer */
+	size_t last_good_sampc;
+	size_t conceal_frames;    /* consecutive concealed frames since last success */
+	size_t fade_len_frames;   /* ~5ms fade-to-silence window */
+
+	/* Diagnostics -- updated on the RT thread, read on the main thread */
+	RE_ATOMIC size_t resamp_err_count;
+	RE_ATOMIC size_t enomem_count;
+	RE_ATOMIC size_t concealed_count;
+	RE_ATOMIC size_t frames_delivered;
+
+	struct tmr tmr;               /* main-thread stats reporting */
+	size_t rep_resamp_err;
+	size_t rep_enomem;
+	size_t rep_concealed;
 };
+
+
+/**
+ * Compute the [gain_start, gain_end) of a linear fade-to-silence ramp for
+ * the next `frames` samples of concealment, based on how many frames have
+ * already been concealed back-to-back.
+ */
+static void conceal_gain_range(struct ausrc_st *st, size_t frames,
+				float *gain_start, float *gain_end)
+{
+	size_t fade_len = st->fade_len_frames ? st->fade_len_frames : 1;
+	float g0 = 1.f - (float)st->conceal_frames / (float)fade_len;
+	float g1 = 1.f - (float)(st->conceal_frames + frames) / (float)fade_len;
+
+	if (g0 < 0.f) g0 = 0.f;
+	if (g0 > 1.f) g0 = 1.f;
+	if (g1 < 0.f) g1 = 0.f;
+	if (g1 > 1.f) g1 = 1.f;
+
+	*gain_start = g0;
+	*gain_end   = g1;
+}
+
+
+/* Repeat (and fade, on sustained errors) the last good S16 frame */
+static size_t conceal_s16(struct ausrc_st *st, int16_t *dst, size_t sampc_max)
+{
+	const int16_t *src = st->last_good_buf;
+	size_t ch = st->prm.ch;
+	size_t sampc = st->last_good_sampc;
+	size_t frames, j;
+	float g0, g1;
+
+	if (sampc > sampc_max)
+		sampc = sampc_max;
+
+	frames = sampc / ch;
+	conceal_gain_range(st, frames, &g0, &g1);
+
+	for (j = 0; j < frames; j++) {
+		float t = frames > 1 ? (float)j / (float)(frames - 1) : 0.f;
+		float gain = g0 + (g1 - g0) * t;
+		size_t k;
+
+		for (k = 0; k < ch; k++) {
+			size_t idx = j * ch + k;
+			dst[idx] = (int16_t)((float)src[idx] * gain);
+		}
+	}
+
+	st->conceal_frames += frames;
+
+	return frames * ch;
+}
+
+
+/* Repeat (and fade, on sustained errors) the last good float frame */
+static size_t conceal_float(struct ausrc_st *st, float *dst, size_t sampc_max)
+{
+	const float *src = st->last_good_buf;
+	size_t ch = st->prm.ch;
+	size_t sampc = st->last_good_sampc;
+	size_t frames, j;
+	float g0, g1;
+
+	if (sampc > sampc_max)
+		sampc = sampc_max;
+
+	frames = sampc / ch;
+	conceal_gain_range(st, frames, &g0, &g1);
+
+	for (j = 0; j < frames; j++) {
+		float t = frames > 1 ? (float)j / (float)(frames - 1) : 0.f;
+		float gain = g0 + (g1 - g0) * t;
+		size_t k;
+
+		for (k = 0; k < ch; k++) {
+			size_t idx = j * ch + k;
+			dst[idx] = src[idx] * gain;
+		}
+	}
+
+	st->conceal_frames += frames;
+
+	return frames * ch;
+}
 
 
 static int process_handler(jack_nframes_t nframes, void *arg)
@@ -69,14 +173,22 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 						   st->sampv_lin, sampc);
 
 			if (err) {
-				info("jack: auresamp err: %d (max %zu req)\n", err, out_sampc_max);
-				return 0;
-			}
+				re_atomic_rlx_add(err == ENOMEM ?
+					&st->enomem_count : &st->resamp_err_count, 1);
 
-			if (out_sampc > out_sampc_max)
-				out_sampc = out_sampc_max;
-			/* ensure multiple of channels */
-			out_sampc -= (out_sampc % st->prm.ch);
+				out_sampc = conceal_s16(st, st->sampv_rs, out_sampc_max);
+			}
+			else {
+				if (out_sampc > out_sampc_max)
+					out_sampc = out_sampc_max;
+				/* ensure multiple of channels */
+				out_sampc -= (out_sampc % st->prm.ch);
+
+				memcpy(st->last_good_buf, st->sampv_rs,
+				       out_sampc * sizeof(int16_t));
+				st->last_good_sampc = out_sampc;
+				st->conceal_frames = 0;
+			}
 
 			auframe_init(&af, st->prm.fmt, st->sampv_rs, out_sampc,
 						 st->prm.srate, st->prm.ch);
@@ -88,30 +200,33 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 		}
 	}
 	else if (st->prm.fmt == AUFMT_FLOAT && st->resamp) {
-		/* AUFMT_FLOAT with resampling - convert to s16, resample, then back */
+		/* AUFMT_FLOAT with resampling -- resample float samples
+		 * directly, no S16 round-trip */
 		size_t out_sampc_max = st->sampv_rs_size;
 		size_t out_sampc = out_sampc_max;
 
-		/* convert from float to 16-bit for resampling */
-		auconv_to_s16(st->sampv_lin, AUFMT_FLOAT, st->sampv, sampc);
-
 		/* resample from JACK engine rate to application rate */
-		err = auresamp(st->resamp,
-					   st->sampv_rs, &out_sampc,
-					   st->sampv_lin, sampc);
+		err = auresampf(st->resamp,
+					   st->sampv, &out_sampc,
+					   st->sampv, sampc);
 
 		if (err) {
-			info("jack: auresamp err: %d (max %zu req)\n", err, out_sampc_max);
-			return 0;
+			re_atomic_rlx_add(err == ENOMEM ?
+				&st->enomem_count : &st->resamp_err_count, 1);
+
+			out_sampc = conceal_float(st, st->sampv, out_sampc_max);
 		}
+		else {
+			if (out_sampc > out_sampc_max)
+				out_sampc = out_sampc_max;
+			/* ensure multiple of channels */
+			out_sampc -= (out_sampc % st->prm.ch);
 
-		if (out_sampc > out_sampc_max)
-			out_sampc = out_sampc_max;
-		/* ensure multiple of channels */
-		out_sampc -= (out_sampc % st->prm.ch);
-
-		/* convert resampled s16 back to float */
-		auconv_from_s16(AUFMT_FLOAT, st->sampv, st->sampv_rs, out_sampc);
+			memcpy(st->last_good_buf, st->sampv,
+			       out_sampc * sizeof(float));
+			st->last_good_sampc = out_sampc;
+			st->conceal_frames = 0;
+		}
 
 		auframe_init(&af, st->prm.fmt, st->sampv, out_sampc,
 					 st->prm.srate, st->prm.ch);
@@ -126,6 +241,7 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 
 	/* 1. read data from app (signed 16-bit) interleaved */
 	st->rh(&af, st->arg);
+	re_atomic_rlx_add(&st->frames_delivered, 1);
 
 	return 0;
 }
@@ -140,11 +256,40 @@ static int xrun_handler(void *arg)
 }
 
 
+/* Main-thread only: periodic summary of RT-thread diagnostic counters */
+static void report_handler(void *arg)
+{
+	struct ausrc_st *st = arg;
+	size_t resamp_err, enomem, concealed;
+
+	resamp_err = re_atomic_rlx(&st->resamp_err_count);
+	enomem     = re_atomic_rlx(&st->enomem_count);
+	concealed  = re_atomic_rlx(&st->concealed_count);
+
+	if (resamp_err != st->rep_resamp_err || enomem != st->rep_enomem ||
+	    concealed != st->rep_concealed) {
+
+		info("jack: source resampler stats:"
+		     " delivered=%zu concealed=%zu enomem=%zu err=%zu\n",
+		     re_atomic_rlx(&st->frames_delivered),
+		     concealed, enomem, resamp_err);
+
+		st->rep_resamp_err = resamp_err;
+		st->rep_enomem     = enomem;
+		st->rep_concealed  = concealed;
+	}
+
+	tmr_start(&st->tmr, 1000, report_handler, st);
+}
+
+
 static void ausrc_destructor(void *arg)
 {
 	struct ausrc_st *st = arg;
 
 	info("jack: source destroy\n");
+
+	tmr_cancel(&st->tmr);
 
 	if (st->client)
 		jack_client_close(st->client);
@@ -154,6 +299,7 @@ static void ausrc_destructor(void *arg)
 	mem_deref(st->resamp);
 	mem_deref(st->sampv_rs);
 	mem_deref(st->sampv_lin);
+	mem_deref(st->last_good_buf);
 }
 
 
@@ -285,7 +431,9 @@ static int start_jack(struct ausrc_st *st)
 			auresamp_init(st->resamp);
 			err = auresamp_setup(st->resamp,
                                      engine_srate, st->prm.ch,
-                                     st->prm.srate, st->prm.ch);
+                                     st->prm.srate, st->prm.ch,
+                                     st->nframes,
+                                     st->prm.fmt == AUFMT_FLOAT);
 
 			if (err) {
 				warning("jack: could not setup resampler"
@@ -300,39 +448,57 @@ static int start_jack(struct ausrc_st *st)
 		}
 	}
 
-	if (st->prm.fmt == AUFMT_S16LE || 
-		(st->prm.fmt == AUFMT_FLOAT && st->resamp)) {
-		/* Always allocate buffer for float to s16 conversion */
+	if (st->prm.fmt == AUFMT_S16LE) {
+		/* Scratch buffer for the float->s16 conversion (used both
+		 * as the final S16LE output when no resampling is needed,
+		 * and as the resampler input otherwise). */
 		st->sampv_lin = mem_alloc(st->nframes *
 			st->prm.ch * sizeof(int16_t), NULL);
 
 		if (!st->sampv_lin)
 			return ENOMEM;
+	}
 
-		/* Pre-allocate resampling output buffer if needed */
-		if (st->resamp) {
-			/* Compute precise worst-case output frames for this JACK period
-			 * out_frames = ceil(nframes * target_srate / engine_srate)
-			 * Add generous safety margin to account for filter latency.
-			 */
-			const uint32_t target_srate = st->prm.srate;
-			const uint32_t eng_srate    = engine_srate; /* from above */
-			size_t out_frames = (size_t)((st->nframes * (uint64_t)target_srate
-										  + eng_srate - 1) / eng_srate);
-			out_frames += 256; /* safety margin in frames */
+	if (st->resamp) {
+		/* Compute precise worst-case output frames for this JACK period
+		 * out_frames = ceil(nframes * target_srate / engine_srate)
+		 * Add generous safety margin to account for filter latency.
+		 */
+		const uint32_t target_srate = st->prm.srate;
+		const uint32_t eng_srate    = engine_srate; /* from above */
+		size_t out_frames = (size_t)((st->nframes * (uint64_t)target_srate
+									  + eng_srate - 1) / eng_srate);
+		out_frames += 256; /* safety margin in frames */
 
-			/* Total samples = frames * channels */
-			st->sampv_rs_size = out_frames * st->prm.ch;
-			st->sampv_rs = mem_alloc(st->sampv_rs_size * sizeof(int16_t), NULL);
+		/* Total samples = frames * channels */
+		st->sampv_rs_size = out_frames * st->prm.ch;
 
+		if (st->prm.fmt == AUFMT_S16LE) {
+			st->sampv_rs = mem_alloc(
+				st->sampv_rs_size * sizeof(int16_t), NULL);
 			if (!st->sampv_rs)
 				return ENOMEM;
-
-			info("jack: source allocated resampling buffer: %zu samples "
-				 "(%zu frames * %u ch, eng %u -> tgt %u)\n",
-				 st->sampv_rs_size, out_frames, st->prm.ch,
-				 eng_srate, target_srate);
 		}
+
+		/* Concealment buffer: same element type as the
+		 * delivered format, zero-initialized so an error
+		 * before the first successful conversion yields
+		 * silence rather than garbage. */
+		st->last_good_buf = mem_zalloc(st->sampv_rs_size *
+			(st->prm.fmt == AUFMT_S16LE ?
+				sizeof(int16_t) : sizeof(float)), NULL);
+		if (!st->last_good_buf)
+			return ENOMEM;
+		st->last_good_sampc = st->sampv_rs_size;
+
+		st->fade_len_frames = (size_t)st->prm.srate * 5 / 1000;
+		if (!st->fade_len_frames)
+			st->fade_len_frames = 1;
+
+		info("jack: source allocated resampling buffer: %zu samples "
+			 "(%zu frames * %u ch, eng %u -> tgt %u)\n",
+			 st->sampv_rs_size, out_frames, st->prm.ch,
+			 eng_srate, target_srate);
 	}
 
 	st->sampc = st->nframes * st->prm.ch;
@@ -372,6 +538,9 @@ static int start_jack(struct ausrc_st *st)
 		warning("jack: cannot activate client");
 		return ENODEV;
 	}
+
+	tmr_init(&st->tmr);
+	tmr_start(&st->tmr, 1000, report_handler, st);
 
 	if (jack_connect_ports) {
 

@@ -286,7 +286,8 @@ static int encode(struct aufilt_enc_st *aufilt_enc_st, struct auframe *af)
 			continue;
 
 		err = auresamp_setup(&enc->resamp, mix->prm.srate, mix->prm.ch,
-				     enc->prm.srate, enc->prm.ch);
+				     enc->prm.srate, enc->prm.ch,
+				     af->sampc / enc->prm.ch, false);
 		if (err) {
 			warning("mixminus/auresamp_setup error (%m)\n", err);
 			goto out;
