@@ -13,7 +13,7 @@ extern "C" {
 
 
 /** Defines the Baresip version string */
-#define BARESIP_VERSION "4.1.1"
+#define BARESIP_VERSION "4.1.3"
 
 
 #ifndef NET_MAX_NS

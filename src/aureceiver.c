@@ -230,7 +230,7 @@ static int aurecv_stream_decode(struct audio_recv *ar,
 
 	/* TODO: PLC */
 	if (lostc && ac->plch) {
-
+		info("audio_recv: PLC triggered - lostc=%u frames\n", lostc);
 		err = ac->plch(ar->dec,
 				   ar->fmt, ar->sampv, &sampc,
 				   mbuf_buf(mb), mbuf_get_left(mb));
@@ -239,6 +239,9 @@ static int aurecv_stream_decode(struct audio_recv *ar,
 				ac->name, mbuf_get_left(mb), err);
 			goto out;
 		}
+	}
+	else if (lostc && !ac->plch) {
+		info("audio_recv: lostc=%u but no PLC handler\n", lostc);
 	}
 	else if (mbuf_get_left(mb)) {
 
@@ -340,14 +343,7 @@ void aurecv_receive(struct audio_recv *ar, const struct rtp_header *hdr,
 		goto out;
 	}
 
-	/* TODO:  what if lostc > 1 ?*/
-	/* PLC should generate lostc frames here. Not only one.
-	 * aubuf should replace PLC frames with late arriving real frames.
-	 * It should use timestamp to decide if a frame should be replaced. */
-/*        if (lostc)*/
-/*                (void)aurecv_stream_decode(ar, hdr, mb, lostc, drop);*/
-
-	(void)aurecv_stream_decode(ar, hdr, mb, 0, drop);
+	(void)aurecv_stream_decode(ar, hdr, mb, lostc, drop);
 
 out:
 	mtx_unlock(ar->mtx);

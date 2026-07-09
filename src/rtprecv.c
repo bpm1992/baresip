@@ -346,6 +346,8 @@ static void decode_frames(struct rtp_receiver *rx)
 			break;
 
 		lostc = lostcalc(rx, hdr.seq);
+		if (lostc > 0)
+			info("rtprecv: lostc=%d seq=%u\n", lostc, hdr.seq);
 
 		err = handle_rtp(rx, &hdr, mb, lostc > 0 ? lostc : 0,
 				 err == EAGAIN);

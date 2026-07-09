@@ -131,6 +131,15 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 }
 
 
+/* Fix 5: report xruns so they are visible in logs */
+static int xrun_handler(void *arg)
+{
+	(void)arg;
+	warning("jack: source xrun — buffer underrun/overrun\n");
+	return 0;
+}
+
+
 static void ausrc_destructor(void *arg)
 {
 	struct ausrc_st *st = arg;
@@ -210,9 +219,49 @@ static int start_jack(struct ausrc_st *st)
 	info("jack: destination unique name `%s' assigned\n", client_name);
 
 	jack_set_process_callback(st->client, process_handler, st);
+	jack_set_xrun_callback(st->client, xrun_handler, st);  /* fix 5 */
 
 	engine_srate = jack_get_sample_rate(st->client);
 	st->nframes  = jack_get_buffer_size(st->client);
+
+	/* jack_get_sample_rate() can occasionally return a bogus value
+	 * (observed as 0 or UINT32_MAX) immediately after jack_client_open(),
+	 * most likely due to a race where the client connects while the
+	 * JACK server is still finishing engine bring-up (e.g. autostart)
+	 * or another client is mid-connect. Retry briefly before giving up
+	 * rather than feeding a garbage rate into the resampler setup below,
+	 * which would otherwise fail deep inside libswresample with a
+	 * confusing "out of range" error.
+	 */
+	if (engine_srate == 0 || engine_srate == (jack_nframes_t)-1) {
+		int retry;
+
+		warning("jack: engine sample rate looks invalid (%" PRIu32
+			"), retrying...\n", engine_srate);
+
+		for (retry = 1; retry <= 5; retry++) {
+			sys_msleep(20);
+			engine_srate = jack_get_sample_rate(st->client);
+
+			info("jack: retry %d/5: engine sample rate now"
+			     " %" PRIu32 "\n", retry, engine_srate);
+
+			if (engine_srate != 0 &&
+			    engine_srate != (jack_nframes_t)-1)
+				break;
+		}
+
+		if (engine_srate == 0 || engine_srate == (jack_nframes_t)-1) {
+			warning("jack: engine sample rate still invalid"
+				" (%" PRIu32 ") after retrying, "
+				"aborting source start\n", engine_srate);
+			return EAGAIN;
+		}
+
+		info("jack: engine sample rate recovered to %" PRIu32
+		     " after %d retr%s\n", engine_srate, retry,
+		     retry == 1 ? "y" : "ies");
+	}
 
 	info("jack: engine sample rate: %" PRIu32 " max_frames=%u\n",
 	     engine_srate, st->nframes);
