@@ -11,6 +11,13 @@
 #include "mod_jack.h"
 
 
+/* Upper bound on how far process_handler() will self-tune
+ * st->headroom_frames (see below) -- also used by start_jack() to size
+ * sampv_rs/sampv_float with enough margin that the headroom request can
+ * never be silently truncated by the sampc_rs clamp. */
+#define JACK_PLAY_MAX_HEADROOM_FRAMES 16
+
+
 struct auplay_st {
 	struct auplay_prm prm;
 	float *sampv;
@@ -38,6 +45,16 @@ struct auplay_st {
 	                             previous callback */
 	float out_gain;
 
+	/* Self-tuning request headroom (engine-rate frames). Only the RT
+	 * thread writes it; it's atomic so the main-thread reporter can read
+	 * a coherent value. Bumped whenever the benign zero-pad shortfall
+	 * path fires, so the amount of extra input we request converges to
+	 * whatever libswresample actually needs on this ratio/period-size
+	 * combination instead of a fixed guess. Capped at
+	 * JACK_PLAY_MAX_HEADROOM_FRAMES, which is the bound start_jack()
+	 * sized sampv_rs/sampv_float against. */
+	RE_ATOMIC size_t headroom_frames;
+
 	/* Concealment on resampler error/underrun (never drop a JACK period) */
 	void *last_good_buf;      /* sampc samples, same type as the active
 	                             engine-rate carry buffer */
@@ -49,12 +66,14 @@ struct auplay_st {
 	RE_ATOMIC size_t resamp_err_count;
 	RE_ATOMIC size_t enomem_count;
 	RE_ATOMIC size_t concealed_count;
+	RE_ATOMIC size_t zero_fill_count;
 	RE_ATOMIC size_t frames_delivered;
 
 	struct tmr tmr;               /* main-thread stats reporting */
 	size_t rep_resamp_err;
 	size_t rep_enomem;
 	size_t rep_concealed;
+	size_t rep_zero_fill;
 };
 
 
@@ -184,12 +203,34 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 			size_t need_out_frames = (nframes > carry_frames)
 				? nframes - carry_frames : 0;
 
+			/*
+			 * Bias the request st->headroom_frames output
+			 * frames high. On the fractional 147:160 ratio,
+			 * ceil-rounding inside auresamp_get_input_frames()
+			 * can still land short of need_out_frames once
+			 * swr_convert() actually runs; requesting headroom
+			 * pushes the resampler to (near-)always meet or
+			 * exceed sampc, so the surplus rides st->extra into
+			 * the next callback instead of tripping the
+			 * zero-pad fallback below. headroom_frames starts
+			 * at 1 and self-tunes upward (see the zero-pad
+			 * branches below) whenever that fallback actually
+			 * fires, so it converges to whatever this
+			 * ratio/period size really needs rather than a
+			 * fixed guess -- capped at
+			 * JACK_PLAY_MAX_HEADROOM_FRAMES, which bounds
+			 * sampv_rs_size/sampv_float_size in start_jack().
+			 */
+			size_t headroom = re_atomic_rlx(&st->headroom_frames);
 			size_t input_frames = auresamp_get_input_frames(
-				st->resamp, need_out_frames);
+				st->resamp,
+				need_out_frames ?
+					need_out_frames + headroom : 0);
 			sampc_rs = input_frames * st->prm.ch;
 
 			if (st->prm.fmt == AUFMT_S16LE) {
 				bool hard_error = false;
+				bool zero_filled = false;
 				size_t avail = 0;
 				size_t total;
 				size_t carry;
@@ -240,18 +281,36 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 					total = sampc;
 				}
 				else if (total < sampc) {
-					/* Benign shortfall (filter warmup /
-					 * phase rounding on the non-integer
-					 * ratio) -- zero-pad the small gap.
-					 * Not an error; must not disturb the
-					 * concealment fade state. */
+					/* Benign shortfall -- the request
+					 * headroom above should make this
+					 * rare/cold-start-only, but if
+					 * headroom_frames hasn't converged
+					 * yet (or the ratio needs more), zero
+					 * pad the small gap and self-tune: bump
+					 * headroom_frames so future callbacks
+					 * request more input. Not an error;
+					 * must not disturb the concealment
+					 * fade state, and must not be mistaken
+					 * for a real period when seeding
+					 * last_good_buf below. */
 					memset(st->sampv_lin + total, 0,
 					       (sampc - total) *
 					       sizeof(int16_t));
 					total = sampc;
+					zero_filled = true;
+
+					re_atomic_rlx_add(&st->zero_fill_count, 1);
+					{
+						size_t hf = re_atomic_rlx(
+							&st->headroom_frames);
+						if (hf < JACK_PLAY_MAX_HEADROOM_FRAMES)
+							re_atomic_rlx_set(
+								&st->headroom_frames,
+								hf + 1);
+					}
 				}
 
-				if (!hard_error) {
+				if (!hard_error && !zero_filled) {
 					memcpy(st->last_good_buf, st->sampv_lin,
 					       sampc * sizeof(int16_t));
 					st->last_good_sampc = sampc;
@@ -277,6 +336,7 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 				 * directly (no S16 round-trip).
 				 */
 				bool hard_error = false;
+				bool zero_filled = false;
 				size_t avail = 0;
 				size_t total;
 				size_t carry;
@@ -327,17 +387,35 @@ static int process_handler(jack_nframes_t nframes, void *arg)
 					total = sampc;
 				}
 				else if (total < sampc) {
-					/* Benign shortfall (filter warmup /
-					 * phase rounding on the non-integer
-					 * ratio) -- zero-pad the small gap.
-					 * Not an error; must not disturb the
-					 * concealment fade state. */
+					/* Benign shortfall -- the request
+					 * headroom above should make this
+					 * rare/cold-start-only, but if
+					 * headroom_frames hasn't converged
+					 * yet (or the ratio needs more), zero
+					 * pad the small gap and self-tune: bump
+					 * headroom_frames so future callbacks
+					 * request more input. Not an error;
+					 * must not disturb the concealment
+					 * fade state, and must not be mistaken
+					 * for a real period when seeding
+					 * last_good_buf below. */
 					memset(st->sampv_lin_f + total, 0,
 					       (sampc - total) * sizeof(float));
 					total = sampc;
+					zero_filled = true;
+
+					re_atomic_rlx_add(&st->zero_fill_count, 1);
+					{
+						size_t hf = re_atomic_rlx(
+							&st->headroom_frames);
+						if (hf < JACK_PLAY_MAX_HEADROOM_FRAMES)
+							re_atomic_rlx_set(
+								&st->headroom_frames,
+								hf + 1);
+					}
 				}
 
-				if (!hard_error) {
+				if (!hard_error && !zero_filled) {
 					memcpy(st->last_good_buf, st->sampv_lin_f,
 					       sampc * sizeof(float));
 					st->last_good_sampc = sampc;
@@ -405,23 +483,27 @@ static int xrun_handler(void *arg)
 static void report_handler(void *arg)
 {
 	struct auplay_st *st = arg;
-	size_t resamp_err, enomem, concealed;
+	size_t resamp_err, enomem, concealed, zero_fill;
 
 	resamp_err = re_atomic_rlx(&st->resamp_err_count);
 	enomem     = re_atomic_rlx(&st->enomem_count);
 	concealed  = re_atomic_rlx(&st->concealed_count);
+	zero_fill  = re_atomic_rlx(&st->zero_fill_count);
 
 	if (resamp_err != st->rep_resamp_err || enomem != st->rep_enomem ||
-	    concealed != st->rep_concealed) {
+	    concealed != st->rep_concealed || zero_fill != st->rep_zero_fill) {
 
 		info("jack: player resampler stats:"
-		     " delivered=%zu concealed=%zu enomem=%zu err=%zu\n",
+		     " delivered=%zu concealed=%zu enomem=%zu err=%zu"
+		     " zero_fill=%zu headroom=%zu\n",
 		     re_atomic_rlx(&st->frames_delivered),
-		     concealed, enomem, resamp_err);
+		     concealed, enomem, resamp_err, zero_fill,
+		     re_atomic_rlx(&st->headroom_frames));
 
 		st->rep_resamp_err = resamp_err;
 		st->rep_enomem     = enomem;
 		st->rep_concealed  = concealed;
+		st->rep_zero_fill  = zero_fill;
 	}
 
 	tmr_start(&st->tmr, 1000, report_handler, st);
@@ -559,10 +641,20 @@ static int start_jack(struct auplay_st *st)
 
 	/* Maximum app-rate input frames the resampler will ever be asked
 	 * for in one period -- bounds the external resampler's reservoir
-	 * (see auresamp_setup()) and sizes sampv_rs/sampv_float below. */
+	 * (see auresamp_setup()) and sizes sampv_rs/sampv_float below.
+	 * Includes headroom for the self-tuning request bias in
+	 * process_handler() (see st->headroom_frames) so that even at
+	 * JACK_PLAY_MAX_HEADROOM_FRAMES of engine-rate headroom, the
+	 * resulting app-rate request can never exceed sampv_rs_size /
+	 * sampv_float_size and get silently truncated by the sampc_rs
+	 * clamp -- that would defeat the self-tuning entirely and hide
+	 * the problem instead of fixing it. */
 	period_in_frames = ((size_t)st->nframes * st->prm.srate +
 			     st->engine_srate - 1) / st->engine_srate;
 	period_in_frames += 4;
+	period_in_frames += ((size_t)JACK_PLAY_MAX_HEADROOM_FRAMES *
+			      st->prm.srate + st->engine_srate - 1) /
+			     st->engine_srate;
 
 	if (st->engine_srate != st->prm.srate) {
 		if (st->prm.fmt == AUFMT_S16LE || st->prm.fmt == AUFMT_FLOAT) {
@@ -590,6 +682,7 @@ static int start_jack(struct auplay_st *st)
 			}
 
 			st->extra = 0;
+			re_atomic_rlx_set(&st->headroom_frames, 1);
 		}
 		else {
 			warning("jack: samplerate %uHz expected\n",
